@@ -42,14 +42,22 @@ Os administradores são gerenciados dentro do próprio app, sem passar pelo pain
 
 - **Novo usuário**: informe o e-mail (e, se quiser, o nome). O sistema cria o login,
   inclui o e-mail na tabela `admins` e mostra **uma única vez** uma senha provisória
-  (ex.: `Kp7m-Xq2a-9rTz`) para entregar pessoalmente. Se o e-mail já tinha login,
-  o acesso é reativado e uma senha provisória nova é gerada.
+  (ex.: `Kp7m-Xq2a-9rTz`) para entregar pessoalmente. Se o e-mail já é de um
+  administrador, o login é desbloqueado e uma senha provisória nova é gerada. Se o e-mail
+  já tem login mas **não** está na `admins` (o cadastro de logins é compartilhado com
+  outros sistemas do mesmo projeto Supabase), o cadastro é recusado.
 - **Nova senha**: gera outra senha provisória para a pessoa (a atual deixa de valer).
 - **Bloquear / Desbloquear**: impede ou libera o login, sem tirar da `admins`.
-- **Remover**: tira da `admins` e bloqueia o login. A conta não é apagada; "Novo usuário"
-  com o mesmo e-mail reativa.
+- **Remover**: tira da `admins` e bloqueia o login. A conta não é apagada, mas some da
+  aba e não pode ser cadastrada de novo por "Novo usuário". Para readmitir, inclua o
+  e-mail **em minúsculas** na `admins` pelo SQL Editor
+  (ex.: `insert into public.admins (email) values ('pessoa@exemplo.com');`); a pessoa volta à aba como bloqueada e aí dá para
+  desbloquear e gerar senha.
 - **Alterar minha senha** (cabeçalho): cada pessoa troca a própria senha. É assim que se
   sai da senha provisória.
+
+A aba lista e age **só** sobre logins cujo e-mail está na `admins`; os demais logins do
+projeto não aparecem e não podem ser alterados por ela.
 
 Travas: ninguém age sobre a própria conta, e nunca fica menos de um administrador ativo.
 O projeto não envia e-mail; toda senha é entregue em mãos.
@@ -261,8 +269,15 @@ supabase functions deploy usuarios --project-ref gcdrjkqexfbuenpkvovo
 
 A função usa `SUPABASE_URL` e `SUPABASE_SERVICE_ROLE_KEY`, que o Supabase injeta sozinho.
 Ela só atende quem tem sessão válida **e** e-mail na tabela `admins`, e aceita chamadas
-apenas de `https://projetos-realbem.github.io` (e, até a migração terminar, também de
-`https://robertocassianoteixeira.github.io`) e de `localhost`.
+apenas de `https://projetos-realbem.github.io`. Para testar o `index.html` local, defina o
+secret `CORS_DEV=1` (libera `localhost` e `127.0.0.1`) só enquanto testa; em produção,
+não defina.
+
+Testes das regras (cliente do Supabase simulado, sem rede), com Node 23.6 ou mais novo:
+
+```bash
+node --test supabase/functions/tests/
+```
 
 Para testar o `index.html` localmente, sirva a pasta por HTTP (ex.: `npx serve .`) e
 abra `http://localhost:3000`. Abrir o arquivo direto (`file://`) não funciona com a função.
