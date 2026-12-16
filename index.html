@@ -334,7 +334,7 @@ const FORMATOS = ['Priorização semanal','Demo de caso','Exploração de técni
 /* ===================== ESTADO ===================== */
 let session = null;          // sessão Supabase Auth (admin logado)
 let isAdmin = false;         // usuário logado consta em `admins`?
-let cache = { problemas: [], iniciativas: [], sessoes: [], comentarios: [], impactos: [], abordagens: [], pendencias: [] };
+let cache = { problemas: [], iniciativas: [], sessoes: [], comentarios: [], impactos: [], abordagens: [], pendencias: [], sessaoProblemas: [] };
 let currentTab = 'dashboard';
 let filterStatus = 'Nova';
 let filterProbStatus = 'Novo';
@@ -485,12 +485,42 @@ async function salvarPendencias(sessaoId, form, editing){
   return null;
 }
 
+/* ===================== VÍNCULO PROBLEMA x SESSÃO (sessao_problemas, N:N) ===================== */
+// fonte única do vínculo: cache.sessaoProblemas (a coluna problemas.sessao_id não é mais lida nem gravada)
+function sessaoCodigo(s){ return s.codigo||('Sessão '+(s.numero||'')); }
+function sessoesDoProblema(pid){
+  const ids=new Set(cache.sessaoProblemas.filter(v=>v.problema_id===pid).map(v=>v.sessao_id));
+  return cache.sessoes.filter(s=>ids.has(s.id))
+    .sort((a,b)=>String(a.data||'').localeCompare(String(b.data||''))||String(a.codigo||'').localeCompare(String(b.codigo||'')));
+}
+function problemasDaSessao(sid){
+  const ids=new Set(cache.sessaoProblemas.filter(v=>v.sessao_id===sid).map(v=>v.problema_id));
+  return cache.problemas.filter(p=>ids.has(p.id));
+}
+function problemaTemSessao(pid){ return cache.sessaoProblemas.some(v=>v.problema_id===pid&&cache.sessoes.some(s=>s.id===v.sessao_id)); }
+// 1–2 sessões: "S-03, S-04"; 3+: "N sessões". `completo` vai no title.
+function fmtSessoesCurto(lista){
+  const cods=(lista||[]).map(sessaoCodigo);
+  return { curto: cods.length<=2?cods.join(', '):`${cods.length} sessões`, completo: cods.join(', ') };
+}
+async function vincularProblemaSessao(sessaoId,problemaId){
+  const { error } = await sb.from('sessao_problemas').insert({sessao_id:sessaoId,problema_id:problemaId});
+  // 23505 = chave duplicada: outro admin/aba já criou este vínculo; o resultado desejado já existe
+  if(error && error.code==='23505') return null;
+  return error;
+}
+async function desvincularProblemaSessao(sessaoId,problemaId){
+  const { error } = await sb.from('sessao_problemas').delete().eq('sessao_id',sessaoId).eq('problema_id',problemaId);
+  return error;
+}
+const ICON_CAL_11=`<svg viewBox="0 0 24 24" width="11" height="11" style="vertical-align:-1px;margin-right:3px" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`;
+
 /* ===================== PAUTA DA SESSÃO (nova aba, imprimir / PDF / copiar) ===================== */
 function pautaDados(s){
-  const ligados=cache.problemas.filter(p=>p.sessao_id===s.id);
+  const ligados=problemasDaSessao(s.id);
   const probOk=st=>normStatus(st)===normStatus('Novo')||normStatus(st)===normStatus('Priorizado');
-  // sessão sem vínculos (ainda não aconteceu): a pauta traz a fila inteira
-  const fila=ligados.length?ligados:cache.problemas.filter(p=>probOk(p.status)&&!p.sessao_id);
+  // sessão sem vínculos (ainda não aconteceu): a pauta traz a fila inteira (inclusive os já levados a outras sessões)
+  const fila=ligados.length?ligados:cache.problemas.filter(p=>probOk(p.status));
   const problemas=[...fila].sort((a,b)=>impactScore(b)-impactScore(a));
   const iniciativas=cache.iniciativas.filter(c=>c.sessao_id===s.id).sort((a,b)=>(a.titulo||'').localeCompare(b.titulo||''));
   return {problemas,usouFila:!ligados.length&&fila.length>0,iniciativas,pendencias:pendDaSessao(s.id)};
@@ -568,7 +598,7 @@ td.muted{color:var(--muted);font-style:italic}
   <h2>1. Tema central</h2>${texto(s.problema)}
   <h2>2. Problemas na fila para análise</h2>
   <table><thead><tr><th>#</th><th>Código</th><th>Problema</th><th>Área</th><th>Solicitante</th><th>Score</th><th>Status</th></tr></thead><tbody>${probRows}</tbody></table>
-  <p class="hint">${usouFila?'A sessão ainda não tem problemas vinculados: a lista traz a fila atual (status Novo ou Priorizado), ordenada pelo score de impacto.':'Problemas vinculados a esta sessão, ordenados pelo score de impacto.'}</p>
+  <p class="hint">${usouFila?'A sessão ainda não tem problemas vinculados: a lista traz a fila atual (todos os problemas com status Novo ou Priorizado, inclusive os já levados a outras sessões), ordenada pelo score de impacto.':'Problemas vinculados a esta sessão, ordenados pelo score de impacto.'}</p>
   <h2>3. Iniciativas em acompanhamento</h2>
   <table><thead><tr><th>Código</th><th>Iniciativa</th><th>Dono</th><th>Status</th></tr></thead><tbody>${iniRows}</tbody></table>
   <h2>4. Decisões de priorização</h2>${texto(s.resultado)}
@@ -595,18 +625,25 @@ function abrirPauta(s){
 }
 
 /* ===================== DATA LAYER (Supabase) ===================== */
+let _avisoVinculosMostrado = false; // toast de falha ao ler sessao_problemas já exibido nesta carga de página?
 async function refreshAll(){
   if(!sb) return;
-  const [pr, ini, ses, com, imp, abo, pen] = await Promise.all([
+  const [pr, ini, ses, com, imp, abo, pen, spr] = await Promise.all([
     sb.from('problemas').select('*'),
     sb.from('iniciativas').select('*'),
     sb.from('sessoes').select('*'),
     sb.from('comentarios').select('*').order('criado_em',{ascending:true}),
     sb.from('impactos').select('*'),
     sb.from('abordagens').select('*'),
-    sb.from('sessao_pendencias').select('*').order('ordem',{ascending:true}).order('criado_em',{ascending:true})
+    sb.from('sessao_pendencias').select('*').order('ordem',{ascending:true}).order('criado_em',{ascending:true}),
+    sb.from('sessao_problemas').select('*')
   ]);
   if(pen && pen.error) console.error('sessao_pendencias:', pen.error);
+  if(spr && spr.error){
+    console.error('sessao_problemas:', spr.error);
+    // aviso visível só para admin logado e uma vez por carga de página
+    if(session && isAdmin && !_avisoVinculosMostrado){ _avisoVinculosMostrado=true; setTimeout(()=>toast('Não foi possível carregar os vínculos de problemas com sessões.','err'),0); }
+  }
   if(pr.error && pr.error.code!=='42501') console.error(pr.error);
   cache.problemas   = pr.data   || [];
   cache.iniciativas = ini.data  || [];
@@ -615,6 +652,7 @@ async function refreshAll(){
   cache.impactos    = (imp && imp.data) || [];
   cache.abordagens  = (abo && abo.data) || [];
   cache.pendencias  = (pen && pen.data) || [];
+  cache.sessaoProblemas = (spr && spr.data) || [];
 }
 
 async function insertProblemaPublic(payload){
@@ -1276,7 +1314,7 @@ function renderProblemasTab(content){
   if(!openForm&&!detail){
     if(list.length){
       html+=`<div class="section-title">Fila priorizada por score de impacto (maior no topo)</div>`;
-      html+=list.map((p,i)=>{const score=impactScore(p);const gc=scoreColor(score);const sc=(PROB_STATUS_COLOR[p.status]||PROB_STATUS_COLOR['Novo']);const ses=p.sessao_id?cache.sessoes.find(x=>x.id===p.sessao_id):null;const sesBadge=p.sessao_id?`<span class="badge" style="background:var(--accent-soft);color:var(--accent)" title="Vinculado a uma sessão"><svg viewBox="0 0 24 24" width="11" height="11" style="vertical-align:-1px;margin-right:3px" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>${ses?esc(ses.codigo||('Sessão '+(ses.numero||''))):'Em sessão'}</span>`:'';return `<div class="list-row" data-openprob="${p.id}"><div class="rank-num">${i+1}</div><div class="status-bar" style="background:${sc.c}"></div><div class="list-row-body"><div class="list-row-title"><span style="font-family:var(--font-mono);color:var(--text-muted);font-size:11.5px;margin-right:7px">${esc(p.codigo||'')}</span>${esc(p.titulo)}</div><div class="list-row-meta"><span class="gut-badge" style="background:${gc.bg};color:${gc.c}">Score ${score.toFixed(1)} · ${gc.label}</span><span class="badge" style="background:${sc.bg};color:${sc.c}">${p.status}</span>${sesBadge}<span>${esc(p.area||'—')}</span><span>por ${esc(p.solicitante||'—')}</span></div></div></div>`;}).join('');
+      html+=list.map((p,i)=>{const score=impactScore(p);const gc=scoreColor(score);const sc=(PROB_STATUS_COLOR[p.status]||PROB_STATUS_COLOR['Novo']);const sesL=sessoesDoProblema(p.id);const sesF=fmtSessoesCurto(sesL);const sesBadge=sesL.length?`<span class="badge" style="background:var(--accent-soft);color:var(--accent)" title="${esc((sesL.length>1?'Vinculado às sessões ':'Vinculado à sessão ')+sesF.completo)}">${ICON_CAL_11}${esc(sesF.curto)}</span>`:'';return `<div class="list-row" data-openprob="${p.id}"><div class="rank-num">${i+1}</div><div class="status-bar" style="background:${sc.c}"></div><div class="list-row-body"><div class="list-row-title"><span style="font-family:var(--font-mono);color:var(--text-muted);font-size:11.5px;margin-right:7px">${esc(p.codigo||'')}</span>${esc(p.titulo)}</div><div class="list-row-meta"><span class="gut-badge" style="background:${gc.bg};color:${gc.c}">Score ${score.toFixed(1)} · ${gc.label}</span><span class="badge" style="background:${sc.bg};color:${sc.c}">${p.status}</span>${sesBadge}<span>${esc(p.area||'—')}</span><span>por ${esc(p.solicitante||'—')}</span></div></div></div>`;}).join('');
     } else html+=`<div class="empty">${iconInbox()}<p>Nenhum problema nesse filtro.</p></div>`;
   }
   content.innerHTML=html;
@@ -1338,16 +1376,16 @@ function attachProblemaFormHandlers(content,editing){
 function problemaDetailHtml(p){
   const score=impactScore(p);const gc=scoreColor(score);const sc=(PROB_STATUS_COLOR[p.status]||PROB_STATUS_COLOR['Novo']);
   const jaPromovido=cache.iniciativas.some(c=>c.problema_id===p.id);
-  const ses=p.sessao_id?cache.sessoes.find(x=>x.id===p.sessao_id):null;
+  const sesL=sessoesDoProblema(p.id); const temSessao=problemaTemSessao(p.id);
   return `<div class="card"><div class="top-actions" style="margin-bottom:8px"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="badge" style="background:${sc.bg};color:${sc.c}">${p.status}</span><span class="gut-badge" style="background:${gc.bg};color:${gc.c}">Score ${score.toFixed(1)} · ${gc.label}</span></div><div class="btn-row" style="margin:0"><button class="btn btn-ghost" id="editProbBtn">Editar</button><button class="btn btn-ghost" id="closeProbBtn">Voltar</button></div></div>
     <div class="detail-field" style="margin-bottom:14px"><div class="k" style="font-family:var(--font-mono)">${esc(p.codigo||'')}</div><div class="v" style="font-family:var(--font-display);font-size:17px">${esc(p.titulo)}</div></div>
     <div class="detail-grid"><div class="detail-field"><div class="k">Solicitante</div><div class="v">${esc(p.solicitante)||'—'}</div></div><div class="detail-field"><div class="k">Área</div><div class="v">${esc(p.area)||'—'}</div></div><div class="detail-field"><div class="k">Esforço</div><div class="v big">${ESFORCO_LABEL[Number(p.esforco)||1]||'—'}</div></div><div class="detail-field"><div class="k">Score de impacto</div><div class="v big" style="color:${gc.c}">${score.toFixed(1)}</div></div></div>
     <div class="detail-field" style="margin-top:6px"><div class="k">Impactos estimados</div><div class="v">${esc(impactosResumo(p))||'—'}</div></div>
     <div class="detail-field" style="margin-bottom:12px"><div class="k">Descrição</div><div class="v">${esc(p.descricao)||'—'}</div></div>
     <div class="detail-field" style="margin-bottom:12px"><div class="k">Impacto estimado</div><div class="v">${esc(p.impacto)||'—'}</div></div>
-    ${ses?`<div class="detail-field" style="margin-bottom:12px"><div class="k">Sessão vinculada</div><div class="v"><a href="#" id="gotoSessaoProbBtn" style="color:var(--accent)">${esc(ses.codigo||'')} · ${fmtDate(ses.data)}${ses.ancora?' · '+esc(ses.ancora):''}</a></div></div>`:''}
+    ${sesL.length?`<div class="detail-field" style="margin-bottom:12px"><div class="k">${sesL.length>1?'Sessões vinculadas':'Sessão vinculada'}</div><div class="v" style="display:flex;flex-direction:column;gap:4px">${sesL.map(ses=>`<a href="#" data-gosessao="${ses.id}" style="color:var(--accent)">${esc(sessaoCodigo(ses))} · ${fmtDate(ses.data)}${ses.ancora?' · '+esc(ses.ancora):''}</a>`).join('')}</div></div>`:''}
     <div class="divider"></div>
-    ${jaPromovido?`<div class="detail-field"><div class="k">Iniciativa</div><div class="v" style="color:var(--green)">✓ Já promovido para iniciativa</div></div>`:(ses?`<div class="btn-row" style="margin-top:0"><button class="btn" id="promoteBtn">${iconRocket()} Priorizar → virar iniciativa</button>${p.status!=='Recusado'?`<button class="btn btn-ghost" id="recusarBtn" style="color:var(--rose)">Recusar</button>`:''}</div><p style="font-size:12px;color:var(--text-muted);margin-top:10px">Decisão da sessão: os de maior score de impacto sobem para priorização e viram iniciativas; os demais podem ser recusados.</p>`:`<div class="detail-field"><div class="k">Priorização / Recusa</div><div class="v" style="color:var(--text-muted);font-size:13px">Disponível somente após o problema ser analisado em uma sessão. Vincule-o a uma sessão na aba <strong>Sessões</strong> para decidir.</div></div>`)}
+    ${jaPromovido?`<div class="detail-field"><div class="k">Iniciativa</div><div class="v" style="color:var(--green)">✓ Já promovido para iniciativa</div></div>`:(temSessao?`<div class="btn-row" style="margin-top:0"><button class="btn" id="promoteBtn">${iconRocket()} Priorizar → virar iniciativa</button>${p.status!=='Recusado'?`<button class="btn btn-ghost" id="recusarBtn" style="color:var(--rose)">Recusar</button>`:''}</div><p style="font-size:12px;color:var(--text-muted);margin-top:10px">Decisão da sessão: os de maior score de impacto sobem para priorização e viram iniciativas; os demais podem ser recusados.</p>`:`<div class="detail-field"><div class="k">Priorização / Recusa</div><div class="v" style="color:var(--text-muted);font-size:13px">Disponível somente após o problema ser analisado em uma sessão. Vincule-o a uma sessão na aba <strong>Sessões</strong> para decidir.</div></div>`)}
     ${timelineHtml(cache.comentarios,'problema_id',p.id,'tlProblema')}
   </div>`;
 }
@@ -1355,7 +1393,7 @@ function attachProblemaDetailHandlers(content,p){
   if(!p) return;
   content.querySelector('#closeProbBtn').addEventListener('click',()=>{openDetail=null;render();});
   content.querySelector('#editProbBtn').addEventListener('click',()=>{openForm='problema';render();});
-  const gsp=content.querySelector('#gotoSessaoProbBtn'); if(gsp) gsp.addEventListener('click',(e)=>{e.preventDefault();currentTab='sessoes';openDetail={type:'sessao',id:p.sessao_id};render();});
+  content.querySelectorAll('[data-gosessao]').forEach(a=>a.addEventListener('click',(e)=>{e.preventDefault();currentTab='sessoes';openForm=null;openDetail={type:'sessao',id:a.dataset.gosessao};render();}));
   const rec=content.querySelector('#recusarBtn'); if(rec) rec.addEventListener('click', async ()=>{ const statusAnt=p.status; const err=await updateRow('problemas',p.id,{status:'Recusado'}); if(err){toast('Erro','err');return;} await addStatusLog({problema_id:p.id},statusAnt,'Recusado'); await refreshAll(); render(); });
   const pr=content.querySelector('#promoteBtn'); if(pr) pr.addEventListener('click', async ()=>{
     const impHerdados=parseIntensidades(p.impactos_json);
@@ -1480,22 +1518,31 @@ function renderSessoesTab(content){
 }
 function sessaoFilaCandidatos(editing){
   const probOk=st=>normStatus(st)===normStatus('Novo')||normStatus(st)===normStatus('Priorizado');
-  const problemas=cache.problemas.filter(p=>(editing&&p.sessao_id===editing.id)||(probOk(p.status)&&!p.sessao_id))
-    .sort((a,b)=>impactScore(b)-impactScore(a));
+  // problemas: todos Novo/Priorizado (podem estar em várias sessões) + Recusados já vinculados a esta sessão (para poder desvincular)
+  const vinc=new Set(editing?problemasDaSessao(editing.id).map(p=>p.id):[]);
+  const porScore=(a,b)=>impactScore(b)-impactScore(a)||(new Date(b.criado_em||0)-new Date(a.criado_em||0));
+  const abertos=cache.problemas.filter(p=>probOk(p.status)).sort(porScore);
+  const outrosVinc=cache.problemas.filter(p=>!probOk(p.status)&&vinc.has(p.id)).sort(porScore);
+  const problemas=[...abertos,...outrosVinc];
   const iniOk=st=>normStatus(st)===normStatus('Nova')||normStatus(st)===normStatus('Priorizado');
   const iniciativas=cache.iniciativas.filter(c=>(editing&&c.sessao_id===editing.id)||(iniOk(c.status)&&!c.sessao_id))
     .sort((a,b)=>(a.titulo||'').localeCompare(b.titulo||''));
-  return {problemas,iniciativas};
+  return {problemas,iniciativas,vinc};
 }
 function sessaoFormHtml(editing){
   const s=editing||{};
-  const {problemas,iniciativas}=sessaoFilaCandidatos(editing);
-  const probHtml=problemas.length?problemas.map(p=>{const score=impactScore(p);const gc=scoreColor(score);return `<label style="display:flex;align-items:center;gap:8px;font-size:13px;padding:5px 2px"><input type="checkbox" name="prob_ids" value="${p.id}" ${p.sessao_id===s.id?'checked':''}><span style="font-family:var(--font-mono);color:var(--text-muted);font-size:11px">${esc(p.codigo||'')}</span><span style="flex:1">${esc(p.titulo)}</span><span class="gut-badge" style="background:${gc.bg};color:${gc.c};font-size:10.5px">Score ${score.toFixed(1)}</span></label>`;}).join(''):`<div style="font-size:12px;color:var(--text-muted);padding:4px 2px">Nenhum problema disponível na fila.</div>`;
+  const {problemas,iniciativas,vinc}=sessaoFilaCandidatos(editing);
+  const probHtml=problemas.length?problemas.map(p=>{
+    const score=impactScore(p);const gc=scoreColor(score);const sc=(PROB_STATUS_COLOR[p.status]||PROB_STATUS_COLOR['Novo']);
+    const outras=sessoesDoProblema(p.id).filter(x=>x.id!==s.id);const of=fmtSessoesCurto(outras);
+    const tambem=outras.length?`<span class="badge" style="background:var(--accent-soft);color:var(--accent);font-size:10.5px" title="${esc((outras.length>1?'Também nas sessões ':'Também na sessão ')+of.completo)}">${ICON_CAL_11}também em ${esc(of.curto)}</span>`:'';
+    return `<label style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:13px;padding:7px 2px"><input type="checkbox" name="prob_ids" value="${p.id}" ${vinc.has(p.id)?'checked':''}><span style="font-family:var(--font-mono);color:var(--text-muted);font-size:11px">${esc(p.codigo||'')}</span><span style="flex:1 1 180px;min-width:0">${esc(p.titulo)}</span><span style="display:flex;gap:6px;flex-wrap:wrap;margin-left:26px">${tambem}<span class="badge" style="background:${sc.bg};color:${sc.c};font-size:10.5px">${esc(p.status||'')}</span><span class="gut-badge" style="background:${gc.bg};color:${gc.c};font-size:10.5px">Score ${score.toFixed(1)}</span></span></label>`;
+  }).join(''):`<div style="font-size:12px;color:var(--text-muted);padding:4px 2px">Nenhum problema com status Novo ou Priorizado.</div>`;
   const iniHtml=iniciativas.length?iniciativas.map(c=>`<label style="display:flex;align-items:center;gap:8px;font-size:13px;padding:5px 2px"><input type="checkbox" name="ini_ids" value="${c.id}" ${c.sessao_id===s.id?'checked':''}><span style="font-family:var(--font-mono);color:var(--text-muted);font-size:11px">${esc(c.codigo||'')}</span><span style="flex:1">${esc(c.titulo)}</span></label>`).join(''):`<div style="font-size:12px;color:var(--text-muted);padding:4px 2px">Nenhuma iniciativa priorizada aguardando sessão.</div>`;
   return `<div class="form-panel"><div class="section-title">${editing?'Editar sessão':'Nova sessão'}</div><form id="sessaoForm">
     <div class="field-row"><div class="field"><label>Data</label><input type="date" name="data" value="${esc(s.data)||today()}"></div><div class="field"><label>Número</label><input name="numero" value="${esc(s.numero)}" placeholder="Ex: 03"></div></div>
     <div class="field-row"><div class="field"><label>Âncora</label><input name="ancora" value="${esc(s.ancora)}"></div><div class="field"><label>Formato</label><select name="formato">${FORMATOS.map(f=>`<option ${s.formato===f?'selected':''}>${f}</option>`).join('')}</select></div></div>
-    <div class="field"><label>Problemas na fila <span class="hint">status Novo ou Priorizado</span></label><div class="card" style="max-height:200px;overflow:auto;padding:6px 10px">${probHtml}</div></div>
+    <div class="field"><label>Problemas <span class="hint">status Novo ou Priorizado · podem estar em mais de uma sessão</span></label><div class="card" style="max-height:280px;overflow:auto;padding:6px 10px">${probHtml}</div><div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">Recusados não aparecem, exceto os já vinculados a esta sessão.</div></div>
     <div class="field"><label>Iniciativas priorizadas <span class="hint">aguardando sessão</span></label><div class="card" style="max-height:200px;overflow:auto;padding:6px 10px">${iniHtml}</div></div>
     <div class="field"><label>Notas / tema central</label><textarea name="problema" rows="2">${esc(s.problema)}</textarea></div>
     <div class="field"><label>Decisões de priorização</label><textarea name="resultado" rows="2">${esc(s.resultado)}</textarea></div>
@@ -1522,12 +1569,15 @@ function attachSessaoFormHandlers(content,editing){
     else { const r=await insertRow('sessoes',payload); err=r.error; sessaoId=r.data?r.data.id:null; }
     if(err){busy=false;toast('Erro ao salvar','err');console.error(err);b.disabled=false;return;}
     if(sessaoId){
-      const {problemas,iniciativas}=sessaoFilaCandidatos(editing);
+      const {problemas,iniciativas,vinc}=sessaoFilaCandidatos(editing);
+      let errVinc=null;
       for(const p of problemas){
         const shouldLink=checkedProbIds.includes(String(p.id));
-        const isLinked=p.sessao_id===sessaoId;
-        if(shouldLink&&!isLinked) await updateRow('problemas',p.id,{sessao_id:sessaoId});
-        else if(!shouldLink&&isLinked) await updateRow('problemas',p.id,{sessao_id:null});
+        const isLinked=vinc.has(p.id);
+        let e=null;
+        if(shouldLink&&!isLinked) e=await vincularProblemaSessao(sessaoId,p.id);
+        else if(!shouldLink&&isLinked) e=await desvincularProblemaSessao(sessaoId,p.id);
+        if(e&&!errVinc){ errVinc=e; console.error(e); } // segue: iniciativas e pendências ainda precisam ser gravadas
       }
       for(const c of iniciativas){
         const shouldLink=checkedIniIds.includes(String(c.id));
@@ -1536,7 +1586,8 @@ function attachSessaoFormHandlers(content,editing){
         else if(!shouldLink&&isLinked) await updateRow('iniciativas',c.id,{sessao_id:null});
       }
       const ep=await salvarPendencias(sessaoId,form,editing);
-      if(ep){ busy=false; console.error(ep); await refreshAll(); openForm=null; render(); toast('Sessão salva, mas houve erro nas pendências','err'); return; }
+      if(ep){ busy=false; console.error(ep); await refreshAll(); openForm=null; render(); toast(errVinc?'Sessão salva, mas houve erro ao vincular problemas e nas pendências':'Sessão salva, mas houve erro nas pendências','err'); return; }
+      if(errVinc){ busy=false; await refreshAll(); openForm=null; render(); toast('Sessão salva, mas houve erro ao vincular problemas','err'); return; }
     }
     busy=false;
     await refreshAll(); openForm=null; render(); toast('Salvo','ok');
@@ -1547,7 +1598,7 @@ function sessaoDetailHtml(s){
   const lig=ligadas.length?ligadas.map(c=>{const col=iniColor(c.status);return `<div class="list-row" data-openini="${c.id}" style="margin-bottom:6px"><div class="status-bar" style="background:${col.c}"></div><div class="list-row-body"><div class="list-row-title" style="font-size:13px">${esc(c.codigo)} ${esc(c.titulo)}</div><div class="list-row-meta"><span class="badge" style="background:${col.bg};color:${col.c}">${c.status}</span></div></div></div>`;}).join(''):`<div style="font-size:13px;color:var(--text-muted)">Nenhuma iniciativa vinculada.</div>`;
   const pend=pendDaSessao(s.id); const pr=pendResumo(s.id);
   const pendHtml=pend.length?pend.map(p=>{const st=pendSituacao(p);return `<label class="pend-item${p.concluida?' done':''}"><input type="checkbox" class="pend-toggle" data-pid="${p.id}" ${p.concluida?'checked':''} title="${p.concluida?'Reabrir':'Marcar como concluída'}"><span class="pend-desc-v">${esc(p.descricao)}</span>${p.responsavel?`<span class="pend-who">${esc(p.responsavel)}</span>`:''}<span class="badge" style="background:${st.bg};color:${st.c}">${st.label}</span></label>`;}).join(''):`<div style="font-size:13px;color:var(--text-muted)">Nenhuma pendência registrada. Use Editar para adicionar.</div>`;
-  const problemasLig=cache.problemas.filter(p=>p.sessao_id===s.id);
+  const problemasLig=problemasDaSessao(s.id).sort((a,b)=>impactScore(b)-impactScore(a));
   const ligProb=problemasLig.length?problemasLig.map(p=>{const score=impactScore(p);const gc=scoreColor(score);const sc=(PROB_STATUS_COLOR[p.status]||PROB_STATUS_COLOR['Novo']);return `<div class="list-row" data-openprob="${p.id}" style="margin-bottom:6px"><div class="status-bar" style="background:${sc.c}"></div><div class="list-row-body"><div class="list-row-title" style="font-size:13px">${esc(p.codigo)} ${esc(p.titulo)}</div><div class="list-row-meta"><span class="badge" style="background:${sc.bg};color:${sc.c}">${p.status}</span><span class="gut-badge" style="background:${gc.bg};color:${gc.c}">Score ${score.toFixed(1)}</span></div></div></div>`;}).join(''):`<div style="font-size:13px;color:var(--text-muted)">Nenhum problema vinculado.</div>`;
   return `<div class="card"><div class="top-actions" style="margin-bottom:8px"><span class="badge" style="background:var(--accent-soft);color:var(--accent)">${esc(s.codigo||'')} · Sessão ${esc(s.numero||'—')}</span><div class="btn-row" style="margin:0"><button class="btn btn-ghost" id="pautaSessaoBtn" title="Abre a pauta em nova aba para imprimir, salvar em PDF ou copiar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg> Pauta</button><button class="btn btn-ghost" id="editSessaoBtn">Editar</button><button class="btn btn-ghost" id="deleteSessaoBtn" style="color:var(--rose)">Excluir</button><button class="btn btn-ghost" id="closeSessaoBtn">Voltar</button></div></div>
     <div class="detail-grid"><div class="detail-field"><div class="k">Data</div><div class="v">${fmtDate(s.data)}</div></div><div class="detail-field"><div class="k">Âncora</div><div class="v">${esc(s.ancora)||'—'}</div></div><div class="detail-field"><div class="k">Formato</div><div class="v">${esc(s.formato)||'—'}</div></div></div>
@@ -1576,18 +1627,21 @@ function attachSessaoDetailHandlers(content,s){
   content.querySelectorAll('[data-openini]').forEach(r=>r.addEventListener('click',()=>{currentTab='iniciativas';openDetail={type:'caso',id:r.dataset.openini};render();}));
   content.querySelectorAll('[data-openprob]').forEach(r=>r.addEventListener('click',()=>{currentTab='problemas';openDetail={type:'problema',id:r.dataset.openprob};render();}));
   content.querySelector('#deleteSessaoBtn').addEventListener('click', async ()=>{
-    const probsLig=cache.problemas.filter(p=>p.sessao_id===s.id);
+    const probsLig=problemasDaSessao(s.id);
     const inisLig=cache.iniciativas.filter(c=>c.sessao_id===s.id);
     const nPend=pendDaSessao(s.id).length;
     const aviso=(probsLig.length||inisLig.length||nPend)
-      ? `Excluir esta sessão?\n\n${probsLig.length} problema(s) voltarão para "Novo", ${inisLig.length} iniciativa(s) serão desvinculadas e ${nPend} pendência(s) serão apagadas.`
+      ? `Excluir esta sessão?\n\n${probsLig.length} problema(s) serão desvinculados (os que não estiverem em outra sessão voltam para "Novo"), ${inisLig.length} iniciativa(s) serão desvinculadas e ${nPend} pendência(s) serão apagadas.`
       : 'Excluir esta sessão?';
     if(!confirm(aviso))return;
     // desvincular e resetar antes de apagar (garante o comportamento independente da FK)
     for(const p of probsLig){
+      const e=await desvincularProblemaSessao(s.id,p.id); if(e){toast('Erro ao desvincular problema','err');console.error(e);return;}
+      const emOutra=cache.sessaoProblemas.some(v=>v.problema_id===p.id&&v.sessao_id!==s.id&&cache.sessoes.some(x=>x.id===v.sessao_id));
       const jaPromovido=cache.iniciativas.some(c=>c.problema_id===p.id);
-      const patch=jaPromovido?{sessao_id:null}:{sessao_id:null,status:'Novo'};
-      const e=await updateRow('problemas',p.id,patch); if(e){toast('Erro ao desvincular problema','err');console.error(e);return;}
+      if(!emOutra&&!jaPromovido&&normStatus(p.status)!==normStatus('Novo')){
+        const e2=await updateRow('problemas',p.id,{status:'Novo'}); if(e2){toast('Erro ao atualizar status do problema','err');console.error(e2);return;}
+      }
     }
     for(const c of inisLig){ const e=await updateRow('iniciativas',c.id,{sessao_id:null}); if(e){toast('Erro ao desvincular iniciativa','err');console.error(e);return;} }
     const err=await deleteRow('sessoes',s.id); if(err){toast('Erro','err');console.error(err);return;}

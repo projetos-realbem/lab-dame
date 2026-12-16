@@ -15,7 +15,7 @@ Colaborador envia problema (público, sem login)
         ↓
 Fila priorizada pelo score de impacto (Σ peso × intensidade ÷ esforço) — status inicial: Novo
         ↓
-Sessão semanal → problema é vinculado à sessão para análise
+Sessão semanal → problema é vinculado à sessão para análise (pode estar em mais de uma)
         ↓
 Na sessão: admin prioriza (→ vira iniciativa) ou recusa o problema
         ↓
@@ -25,7 +25,8 @@ Dashboard consolidado: R$/mês, h/mês, ROI anualizado
 ```
 
 > **Regra de negócio:** priorizar ou recusar um problema só é possível **depois** que
-> ele foi vinculado a uma sessão. Antes disso, o problema permanece na fila com status `Novo`.
+> ele foi vinculado a **pelo menos uma** sessão. Antes disso, o problema permanece na fila
+> com status `Novo`. O mesmo problema pode ser vinculado a várias sessões.
 
 ---
 
@@ -68,13 +69,20 @@ O projeto não envia e-mail; toda senha é entregue em mãos.
 
 ### Problemas
 
-`Novo` → (vinculado a uma sessão) → `Priorizado` **ou** `Recusado`
+`Novo` → (vinculado a uma ou mais sessões) → `Priorizado` **ou** `Recusado`
 
-- **Novo:** recém-enviado, aguardando entrar em uma sessão.
-- **Priorizado:** aprovado na sessão; normalmente vira uma iniciativa.
-- **Recusado:** avaliado e descartado na sessão.
+- **Novo:** recém-enviado ou ainda sem decisão; pode ser vinculado a qualquer sessão.
+- **Priorizado:** aprovado na sessão; normalmente vira uma iniciativa. Continua
+  disponível para vínculo em outras sessões.
+- **Recusado:** avaliado e descartado na sessão. Deixa de ser oferecido para vínculo.
 
-Priorizar/recusar só fica disponível quando o problema está vinculado a uma sessão.
+Priorizar/recusar só fica disponível quando o problema está vinculado a pelo menos uma
+sessão. O status é do problema, não de cada vínculo: vale em todas as sessões em que
+ele está.
+
+Um problema pode estar em **várias sessões ao mesmo tempo**. O detalhe do problema
+("Sessões vinculadas") e a lista da aba Problemas mostram todas elas. Requisitos
+completos em `docs/requisitos/vinculo-problemas-sessoes.md`.
 
 ### Iniciativas
 
@@ -159,18 +167,25 @@ da tabela `problemas` em 05/11/2026 (`supabase/migrations/20261105_remover_colun
 
 Ao criar ou editar uma sessão, o admin pode vincular itens que estão disponíveis:
 
-- **Problemas** com status `Novo` **ou** `Priorizado` que ainda não estejam em nenhuma sessão.
+- **Problemas** com status `Novo` **ou** `Priorizado`, **inclusive os que já estão em
+  outras sessões** (esses aparecem com a etiqueta "também em S-03, S-04"). O mesmo
+  problema pode ficar em várias sessões. Problemas `Recusado` não são oferecidos; só
+  aparecem, já marcados, na sessão à qual estão vinculados, para poderem ser desvinculados.
 - **Iniciativas** com status `Priorizado` que ainda não estejam em nenhuma sessão.
 
-Um item vinculado a uma sessão deixa de aparecer como candidato para outras sessões
-(exceto ao editar a sessão à qual ele já pertence).
+Vincular ou desvincular um problema pelo formulário não muda o status dele.
+
+Uma **iniciativa** vinculada a uma sessão deixa de aparecer como candidata para outras
+sessões (exceto ao editar a sessão à qual ela já pertence). Para iniciativas nada mudou:
+cada uma fica em no máximo uma sessão.
 
 ### Ao excluir uma sessão
 
 Os itens tratados nela são **liberados** automaticamente antes de a sessão ser apagada:
 
-- **Problemas** voltam para o status `Novo` e ficam sem sessão (voltam à fila) —
-  exceto os que já foram promovidos a iniciativa, que apenas perdem o vínculo de sessão.
+- **Problemas** perdem o vínculo com a sessão excluída. Só voltam para o status `Novo`
+  (voltam à fila) os que **não estão em nenhuma outra sessão** e **não foram promovidos
+  a iniciativa**; os demais mantêm o status e os vínculos com as outras sessões.
 - **Iniciativas** são desvinculadas (mantêm o status atual).
 
 Isso garante que nada fique "órfão", independentemente da configuração de chave
@@ -198,7 +213,7 @@ usados no app), prazo opcional e um check de conclusão.
 O botão **Pauta**, no detalhe da sessão, abre em nova aba um documento com:
 dados da sessão, tema central, problemas na fila (os vinculados à sessão, ordenados
 pelo score; se a sessão ainda não tiver vínculos, a fila inteira com status `Novo`
-ou `Priorizado`), iniciativas em acompanhamento, decisões, aprendizados e pendências.
+ou `Priorizado`, mesmo os problemas já vinculados a outras sessões), iniciativas em acompanhamento, decisões, aprendizados e pendências.
 Decisões e aprendizados vazios saem como bloco "a registrar na sessão", para o mesmo
 documento servir de pauta antes da reunião e de registro depois.
 
@@ -372,6 +387,8 @@ Nenhum acesso externo chega nela.
   select distinct status from problemas;
   select distinct status from iniciativas;
   ```
+- **Vínculo problema–sessão:** passa a ficar na tabela de vínculo `sessao_problemas`
+  (um problema, várias sessões), no lugar do campo único `problemas.sessao_id`.
 - **Chave estrangeira de sessão:** `problemas.sessao_id` e `iniciativas.sessao_id` têm
   `on delete set null`, rede de segurança caso uma sessão seja apagada por fora da
   aplicação. Comentários são apagados junto com o item (`on delete cascade`).
@@ -399,6 +416,9 @@ Nenhum acesso externo chega nela.
 
 ## Histórico de mudanças recentes
 
+- **Problema em várias sessões:** problemas `Novo` ou `Priorizado` ficam disponíveis
+  para vínculo em qualquer sessão, mesmo já estando em outras; excluir uma sessão só
+  devolve o problema a `Novo` se ele não estiver em nenhuma outra.
 - **Pendências por sessão** (descrição, responsável, prazo e check) na tabela
   `sessao_pendencias`, com badge na lista de sessões e card no Dashboard.
 - Botão **Pauta** no detalhe da sessão: documento em nova aba para imprimir,

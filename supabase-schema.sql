@@ -3,8 +3,9 @@
 -- Rode este script inteiro no SQL Editor do Supabase.
 --
 -- Espelha o schema `public` do projeto de produção (dump de 04/11/2026,
--- mais a remoção das colunas GUT de 05/11/2026 e a tabela
--- `sessao_pendencias` de 25/11/2026).
+-- mais a remoção das colunas GUT de 05/11/2026, a tabela
+-- `sessao_pendencias` de 25/11/2026 e a tabela `sessao_problemas`
+-- de 16/12/2026).
 -- É idempotente: pode ser rodado num projeto vazio ou por cima de uma
 -- instalação antiga (cria o que falta e não mexe no que já existe).
 -- ============================================================
@@ -102,6 +103,19 @@ alter table public.problemas drop column if exists gravidade;
 alter table public.problemas drop column if exists urgencia;
 alter table public.problemas drop column if exists tendencia;
 create index if not exists idx_problemas_sessao_id on public.problemas (sessao_id);
+
+-- Vínculo N:N entre sessões e problemas: um problema pode entrar em várias
+-- sessões (adicionado em 16/12/2026; ver
+-- supabase/migrations/20261216_sessao_problemas.sql). A cópia dos vínculos
+-- antigos de problemas.sessao_id fica só na migração. A coluna
+-- problemas.sessao_id é legada e será removida numa migração futura.
+create table if not exists public.sessao_problemas (
+  sessao_id    uuid not null references public.sessoes(id) on delete cascade,
+  problema_id  uuid not null references public.problemas(id) on delete cascade,
+  criado_em    timestamptz not null default now(),
+  primary key (sessao_id, problema_id)
+);
+create index if not exists idx_sessao_problemas_problema_id on public.sessao_problemas (problema_id);
 
 -- Iniciativas (problemas priorizados em andamento)
 create table if not exists public.iniciativas (
@@ -229,6 +243,7 @@ alter table public.problemas   enable row level security;
 alter table public.iniciativas enable row level security;
 alter table public.sessoes     enable row level security;
 alter table public.sessao_pendencias enable row level security;
+alter table public.sessao_problemas  enable row level security;
 alter table public.impactos    enable row level security;
 alter table public.abordagens  enable row level security;
 alter table public.comentarios enable row level security;
@@ -284,6 +299,16 @@ create policy sessao_pendencias_all_admin
   on public.sessao_pendencias for all
   to authenticated
   using (public.is_admin()) with check (public.is_admin());
+
+-- ---- sessao_problemas ---- (tudo só admin)
+drop policy if exists sessao_problemas_all_admin on public.sessao_problemas;
+create policy sessao_problemas_all_admin
+  on public.sessao_problemas for all
+  to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+revoke all on public.sessao_problemas from anon;
+revoke all on public.sessao_problemas from authenticated;
+grant select, insert, delete on public.sessao_problemas to authenticated;
 
 -- ---- impactos / abordagens ----
 -- SELECT: público (o formulário de envio mostra os impactos e seus pesos).
