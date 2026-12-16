@@ -4,10 +4,12 @@
 --
 -- Espelha o schema `public` do projeto de produção (dump de 04/11/2026,
 -- mais a remoção das colunas GUT de 05/11/2026, a tabela
--- `sessao_pendencias` de 25/11/2026 e a tabela `sessao_problemas`
--- de 16/12/2026).
+-- `sessao_pendencias` de 25/11/2026, a tabela `sessao_problemas`
+-- de 16/12/2026 e a remoção de `problemas.sessao_id` no mesmo dia).
 -- É idempotente: pode ser rodado num projeto vazio ou por cima de uma
--- instalação antiga (cria o que falta e não mexe no que já existe).
+-- instalação antiga (cria o que falta e remove as colunas que saíram do
+-- schema; uma instalação anterior a 16/12/2026 segue antes o roteiro
+-- docs/virada-sessao-problemas.md).
 -- ============================================================
 
 -- ------------------------------------------------------------
@@ -85,14 +87,12 @@ create table if not exists public.problemas (
   impacto       text not null,              -- nomes dos impactos marcados (texto legado)
   status        text not null default 'Novo'
                   check (status in ('Novo','Em Análise','Priorizado','Recusado')),
-  sessao_id     uuid references public.sessoes(id) on delete set null,
   esforco       int,                        -- definido na sessão (divisor do score)
   impactos_json jsonb not null default '{}'::jsonb,  -- {nome do impacto: intensidade}
   criado_em     timestamptz not null default now()
 );
 
 -- Colunas adicionadas depois da primeira versão (instalações antigas)
-alter table public.problemas add column if not exists sessao_id     uuid references public.sessoes(id) on delete set null;
 alter table public.problemas add column if not exists esforco       int;
 alter table public.problemas add column if not exists impactos_json jsonb not null default '{}'::jsonb;
 
@@ -102,13 +102,20 @@ alter table public.problemas drop column if exists gut;
 alter table public.problemas drop column if exists gravidade;
 alter table public.problemas drop column if exists urgencia;
 alter table public.problemas drop column if exists tendencia;
-create index if not exists idx_problemas_sessao_id on public.problemas (sessao_id);
+
+-- Coluna legada do vínculo único problema–sessão, removida em 16/12/2026 (o
+-- vínculo fica só em sessao_problemas; ver
+-- supabase/migrations/20261216b_remover_problemas_sessao_id.sql).
+-- Atenção: numa instalação antiga que ainda tenha vínculos só nesta coluna,
+-- siga docs/virada-sessao-problemas.md antes de rodar este arquivo, senão
+-- os vínculos se perdem sem cópia.
+drop index if exists public.idx_problemas_sessao_id;
+alter table public.problemas drop column if exists sessao_id;
 
 -- Vínculo N:N entre sessões e problemas: um problema pode entrar em várias
 -- sessões (adicionado em 16/12/2026; ver
--- supabase/migrations/20261216_sessao_problemas.sql). A cópia dos vínculos
--- antigos de problemas.sessao_id fica só na migração. A coluna
--- problemas.sessao_id é legada e será removida numa migração futura.
+-- supabase/migrations/20261216_sessao_problemas.sql). É o único lugar do
+-- vínculo: a coluna antiga problemas.sessao_id foi removida (bloco acima).
 create table if not exists public.sessao_problemas (
   sessao_id    uuid not null references public.sessoes(id) on delete cascade,
   problema_id  uuid not null references public.problemas(id) on delete cascade,
