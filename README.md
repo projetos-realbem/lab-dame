@@ -260,8 +260,10 @@ O bloco de **impactos** do dashboard mostra uma barra por impacto ativo, com a s
 index.html                        App completo (UI + lógica)
 supabase-schema.sql               Schema, triggers e políticas RLS (espelho da produção)
 supabase/config.toml              Configuração mínima do Supabase CLI
-supabase/migrations/              Alterações pontuais já aplicadas em produção (histórico)
-                                  (20261125_sessao_pendencias.sql: tabela de pendências)
+supabase/migrations/              Alterações pontuais de schema, rodadas à mão no SQL Editor
+                                  (20261125_sessao_pendencias.sql: tabela de pendências;
+                                  20261216_sessao_problemas.sql: vínculo N:N problema–sessão;
+                                  20261216b_remover_problemas_sessao_id.sql: tira a coluna antiga)
 supabase/functions/usuarios/      Edge Function de gestão de usuários
 supabase/tests/                   Testes locais de RLS/grants (Postgres descartável em Docker)
 README.md
@@ -397,11 +399,12 @@ não exige mudança no app e pode rodar antes ou depois da remoção de
   select distinct status from problemas;
   select distinct status from iniciativas;
   ```
-- **Vínculo problema–sessão:** passa a ficar na tabela de vínculo `sessao_problemas`
-  (um problema, várias sessões), no lugar do campo único `problemas.sessao_id`.
-- **Chave estrangeira de sessão:** `problemas.sessao_id` e `iniciativas.sessao_id` têm
-  `on delete set null`, rede de segurança caso uma sessão seja apagada por fora da
-  aplicação. Comentários são apagados junto com o item (`on delete cascade`).
+- **Vínculo problema–sessão:** fica só na tabela de vínculo `sessao_problemas`
+  (um problema, várias sessões). O campo único `problemas.sessao_id` foi removido em
+  16/12/2026 (`supabase/migrations/20261216b_remover_problemas_sessao_id.sql`).
+- **Chave estrangeira de sessão:** `iniciativas.sessao_id` tem `on delete set null`,
+  rede de segurança caso uma sessão seja apagada por fora da aplicação. Comentários são
+  apagados junto com o item (`on delete cascade`).
 - **`supabase-schema.sql` é o espelho do banco de produção** (dump de 04/11/2026) e é
   idempotente: pode ser rodado de novo para completar uma instalação antiga. Depois de
   mudar o schema pelo painel, atualize o arquivo (`supabase db dump --linked --schema public`

@@ -60,7 +60,34 @@ order by 1;
 Cada sessão deve ter pelo menos a contagem anotada em (a). Pode haver mais
 se vínculos novos foram feitos no app novo.
 
-## (f) Próxima etapa
+## (f) Remover a coluna antiga
 
-Uma migração futura remove a coluna `problemas.sessao_id` (e o índice
-`idx_problemas_sessao_id`), quando nenhuma versão do app em uso a ler mais.
+Só depois que (d) e (e) estiverem concluídos e conferidos: depois da
+remoção, um vínculo que esteja só em `problemas.sessao_id` não tem mais
+como ser recuperado. Antes de rodar:
+
+1. Confirme no painel do Supabase que há backup recente, ou exporte para
+   CSV o resultado de
+   `select id, sessao_id from public.problemas where sessao_id is not null`
+   e guarde em local restrito. Não crie tabela de backup no schema
+   `public`: ela nasceria sem RLS e legível pela API.
+2. Confira que nenhuma função ou trigger, em nenhum schema (inclusive
+   `mynotes`), cita a coluna no corpo:
+   ```sql
+   select n.nspname, p.proname
+   from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+   where p.prosrc ilike '%sessao_id%'
+     and n.nspname not in ('pg_catalog', 'information_schema');
+   ```
+   Só devem aparecer funções que usam `sessao_id` de outras tabelas.
+3. Rode a conferência opcional do cabeçalho da migração. Diferença só é
+   esperada em vínculos desfeitos de propósito no app.
+
+Depois do merge do PR que a traz, rode
+`supabase/migrations/20261216b_remover_problemas_sessao_id.sql` no SQL
+Editor. Ela remove a coluna `problemas.sessao_id` (com a FK) e o índice
+`idx_problemas_sessao_id`.
+
+A partir daí, os SQLs de (a), (b) e (d) não rodam mais: falham porque a
+coluna não existe. É o que se quer, para nenhuma cópia trazer vínculos
+desfeitos de volta.
