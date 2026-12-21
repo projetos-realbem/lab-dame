@@ -5,7 +5,8 @@
 -- Espelha o schema `public` do projeto de produção (dump de 04/11/2026,
 -- mais a remoção das colunas GUT de 05/11/2026, a tabela
 -- `sessao_pendencias` de 25/11/2026, a tabela `sessao_problemas`
--- de 16/12/2026 e a remoção de `problemas.sessao_id` no mesmo dia).
+-- de 16/12/2026, a remoção de `problemas.sessao_id` e o INSERT público
+-- restrito em `problemas`, ambos no mesmo dia).
 -- É idempotente: pode ser rodado num projeto vazio ou por cima de uma
 -- instalação antiga (cria o que falta e remove as colunas que saíram do
 -- schema; uma instalação anterior a 16/12/2026 segue antes o roteiro
@@ -206,6 +207,13 @@ create sequence if not exists seq_sessao;
 create or replace function public.gen_codigo_problema()
 returns trigger language plpgsql as $$
 begin
+  -- Pela API o código é sempre gerado aqui. O grant por coluna (seção 5) já
+  -- impede informar codigo; este teste cobre o caso de o grant ser reaberto.
+  -- (ver supabase/migrations/20261216c_restringir_insert_publico_problemas.sql)
+  if new.codigo is not null and current_user in ('anon', 'authenticated') then
+    raise exception 'codigo do problema é gerado automaticamente'
+      using errcode = '42501';
+  end if;
   if new.codigo is null then
     new.codigo := 'IA-P' || lpad(nextval('seq_problema')::text, 3, '0');
   end if;
@@ -260,12 +268,19 @@ alter table public.comentarios enable row level security;
 --     A Edge Function `usuarios` mantém esta tabela com a chave de serviço.
 
 -- ---- problemas ----
--- INSERT: qualquer um (anon e authenticated) pode enviar um problema.
+-- INSERT: qualquer um (anon e authenticated) pode enviar um problema, mas só
+-- nas colunas do formulário (id, codigo e criado_em vêm de default/gatilho;
+-- outra coluna no INSERT dá 42501) e, se não for admin, só com status 'Novo'
+-- e sem esforço. (ver supabase/migrations/20261216c_restringir_insert_publico_problemas.sql)
+revoke insert on public.problemas from anon, authenticated;
+grant insert (titulo, solicitante, area, descricao, impacto, impactos_json, esforco, status)
+  on public.problemas to anon, authenticated;
+
 drop policy if exists problemas_insert_public on public.problemas;
 create policy problemas_insert_public
   on public.problemas for insert
   to anon, authenticated
-  with check (true);
+  with check (public.is_admin() or (status = 'Novo' and esforco is null));
 
 -- SELECT / UPDATE / DELETE: só admin.
 drop policy if exists problemas_select_admin on public.problemas;

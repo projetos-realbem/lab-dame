@@ -265,6 +265,7 @@ supabase/migrations/              Alterações pontuais de schema, rodadas à m�
                                   20261216_sessao_problemas.sql: vínculo N:N problema–sessão;
                                   20261216b_remover_problemas_sessao_id.sql: tira a coluna antiga)
 supabase/functions/usuarios/      Edge Function de gestão de usuários
+supabase/tests/                   Testes locais de RLS/grants (Postgres descartável em Docker)
 README.md
 ```
 
@@ -363,13 +364,22 @@ e, em **Authentication → Users**, bloqueie (Ban) o usuário.
 
 | Tabela | INSERT | SELECT | UPDATE / DELETE |
 |---|---|---|---|
-| `problemas` | público (anon) | só admin | só admin |
+| `problemas` | público (anon), só nas colunas do formulário e com status `Novo` sem esforço (admin: qualquer status/esforço) | só admin | só admin |
 | `iniciativas` | só admin | só admin | só admin |
 | `sessoes` | só admin | só admin | só admin |
 | `admins` | sem acesso via API | sem acesso via API | sem acesso via API |
 
 A `admins` é lida internamente pela função `is_admin()` com `security definer`.
 Nenhum acesso externo chega nela.
+
+O INSERT em `problemas` aceita só as colunas `titulo`, `solicitante`, `area`,
+`descricao`, `impacto`, `impactos_json`, `esforco` e `status`. `id`, `codigo` e
+`criado_em` são sempre gerados pelo banco: enviar qualquer outra coluna dá erro de
+permissão (42501). A regra vem da migração
+`supabase/migrations/20261216c_restringir_insert_publico_problemas.sql`, que **deve ser
+rodada no SQL Editor do Supabase** (projeto labdame, New query → cole → Run). É idempotente,
+não exige mudança no app e pode rodar antes ou depois da remoção de
+`problemas.sessao_id` (20261216b).
 
 > **Exclusão de registros:** a interface não oferece mais o botão de excluir problemas
 > e iniciativas — o ciclo correto é recusar/descartar via status. A exclusão de
@@ -419,6 +429,9 @@ Nenhum acesso externo chega nela.
 
 ## Histórico de mudanças recentes
 
+- **INSERT público de problemas restrito** (16/12/2026): sem login só se envia problema
+  `Novo`, sem esforço, e só com as colunas do formulário; código, id e data são do banco
+  (migração `20261216c_restringir_insert_publico_problemas.sql`, rodar no SQL Editor).
 - **Problema em várias sessões:** problemas `Novo` ou `Priorizado` ficam disponíveis
   para vínculo em qualquer sessão, mesmo já estando em outras; excluir uma sessão só
   devolve o problema a `Novo` se ele não estiver em nenhuma outra.
